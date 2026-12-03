@@ -3,7 +3,9 @@
 Unit tests for FactsEngine.
 """
 
+import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +14,7 @@ import re
 
 from core.facts_engine import (
     MAX_FACT_CHARS, FactsEngine, bound_wildcards, contextualize_pattern, get_default_facts_path, lint_pattern,
-    regex_matches,
+    normalize_pattern, pattern_health, regex_matches,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -183,7 +185,7 @@ class TestFactsEngine(unittest.TestCase):
         )
         self.assertIsNotNone(learned)
         self.assertEqual(learned["category"], "gotcha")
-        self.assertEqual(learned["pattern"], "legacy_auth.py|jwt_middleware.py")
+        self.assertEqual(learned["pattern"], r"legacy_auth\.py|jwt_middleware\.py")
 
         # 3. File tool (Edit/Read) touching legacy_auth.py triggers the gotcha mid-turn without CLI flags
         edit_call = {"name": "Edit", "args": {"file_path": "/workspace/src/legacy_auth.py"}}
@@ -630,6 +632,132 @@ class TestStatsSidecar(unittest.TestCase):
         self.engine.match("deploy_staging")
         self.engine.remove_fact("d")
         self.assertFalse((self.path.parent / "facts.stats.json").exists())
+
+
+# A real user pattern: a bare (?i) in the middle. Python < 3.11 warns, 3.11+ raises "global flags not at the start".
+LATE_FLAG_PATTERN = "((?i)(delete|xóa).{0,30}testruns?|testomat.{0,30}(delete|xóa).{0,20}testruns?)"
+
+
+class TestPatternHealth(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "facts.jsonl"
+        self.engine = FactsEngine(self.path)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def codes(self, pattern):
+        return [(level, code) for level, code, _ in pattern_health(pattern)]
+
+    def test_invalid_regex_is_an_error(self):
+        self.assertEqual(self.codes("[invalid regex("), [("ERROR", "invalid-regex")])
+
+    def test_late_global_flag_is_flagged_on_every_python(self):
+        self.assertEqual(self.codes(LATE_FLAG_PATTERN), [("WARN", "late-global-flag")])
+        self.assertEqual(self.codes("deploy_(?s)staging"), [("WARN", "late-global-flag")])
+        self.assertEqual(self.codes("a(?is)b"), [("WARN", "late-global-flag")])
+
+    def test_flag_lookalikes_are_not_flagged(self):
+        for p in (r"(deploy_\(?i)", "(?i)deploy_staging", "(?i)(?s)deploy_staging", "a(?i:b)c_d", "deploy_(?=staging)x",
+                  "deploy_(?:staging|prod)", "(?P<n>deploy_staging)", "deploy_[(?i)]x", "deploy_(?!x)y"):
+            self.assertEqual(self.codes(p), [], p)
+
+    def test_wide_wildcard_warns_above_500_only(self):
+        self.assertEqual(self.codes("deploy_staging.{0,4000}failed"), [("WARN", "wide-wildcard")])
+        self.assertEqual(self.codes("deploy_staging.{900}failed"), [("WARN", "wide-wildcard")])
+        self.assertEqual(self.codes("deploy_staging.{0,500}failed"), [])
+        self.assertEqual(self.codes(r"deploy_staging\.{0,4000}failed"), [])  # escaped dot is a literal
+
+    def test_normalize_pattern_hoists_late_flags_and_leaves_the_rest_alone(self):
+        self.assertEqual(normalize_pattern("((?i)a_b|c_d)"), "(?i)(a_b|c_d)")
+        self.assertEqual(normalize_pattern("(?i)a(?s)b_c"), "(?is)ab_c")
+        for p in ("deploy_(?:a|b)", r"\(?i)x", "(?i)deploy_staging", "[(?i)]", "deploy_staging.{0,4000}"):
+            self.assertEqual(normalize_pattern(p), p)
+
+    def test_late_flag_pattern_matches_after_normalization(self):
+        # Python 3.11+ rejects the raw pattern: that is what silently killed such facts.
+        if sys.version_info >= (3, 11):
+            with self.assertRaises(re.error):
+                re.compile(LATE_FLAG_PATTERN, re.IGNORECASE)
+        self.assertTrue(regex_matches(LATE_FLAG_PATTERN, "xóa testrun testomat"))
+        self.assertTrue(regex_matches(LATE_FLAG_PATTERN, "DELETE the testrun"))
+        self.assertFalse(regex_matches(LATE_FLAG_PATTERN, "run the tests"))
+
+    def test_add_fact_accepts_late_flag_with_warning_and_stores_it_hoisted(self):
+        entry = self.engine.add_fact(LATE_FLAG_PATTERN, "Delete testruns via the Testomat API.", force=True)
+        self.assertTrue(any("late-global-flag" in w for w in entry["warnings"]))
+        self.assertTrue(entry["pattern"].startswith("(?i)"))
+        self.assertTrue(self.engine.match("xóa testrun testomat", record_hits=False))
+        self.assertNotIn("warnings", self.path.read_text(encoding="utf-8"))
+
+    def test_add_fact_still_rejects_invalid_pattern(self):
+        with self.assertRaises(ValueError):
+            self.engine.add_fact("deploy_(staging", "x", force=True)
+
+    def test_hand_edited_invalid_fact_is_skipped_and_reported_once(self):
+        from core.event_log import read_events
+        self.path.write_text(
+            '{"id": "bad", "pattern": "deploy_(staging", "fact": "Use make deploy."}\n'
+            '{"id": "good", "pattern": "deploy_prod", "fact": "Use make deploy-prod."}\n',
+            encoding="utf-8",
+        )
+        for _ in range(3):
+            self.assertEqual([m["id"] for m in self.engine.match("deploy_prod and deploy_(staging")], ["good"])
+        self.engine.match_tool_call({"name": "Bash", "args": {"command": "deploy_(staging"}})
+        errors = [e for e in read_events() if e["event"] == "pattern_error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["fact_id"], "bad")
+
+    def test_late_flag_fact_edited_by_hand_still_fires(self):
+        self.path.write_text(json.dumps({"id": "late", "pattern": LATE_FLAG_PATTERN, "fact": "Use the API."}) + "\n", encoding="utf-8")
+        self.assertEqual([m["id"] for m in self.engine.match("xóa testrun testomat")], ["late"])
+
+
+class TestAutoLearnNoiseFilter(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.engine = FactsEngine(Path(self.tmp.name) / "facts.jsonl")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_lone_ephemeral_ids_are_rejected(self):
+        for p in (
+            "đừng sửa lại đơn `26Y8MDGO` nữa nhé",
+            "never touch order `3f2a9c1e-7b4d-4e8a-9a51-0c6d2b7e1f44` again",
+            "never rerun `9f86d081884c7d659a2feaa0c55ad015` manually",
+            "don't call `84901234567` anymore",
+            "never cancel `ORD-12345` by hand",
+        ):
+            self.assertIsNone(self.engine.auto_learn_from_correction(p), p)
+        self.assertEqual(self.engine.list_facts(), [])
+
+    def test_identifier_like_fast_e2e_script_is_still_learned(self):
+        entry = self.engine.auto_learn_from_correction("always run `fast-e2e.py` before pushing to main")
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry["pattern"].startswith(r"fast\-e2e\.py"))
+        self.assertTrue(regex_matches(entry["pattern"], "run fast-e2e.py please"))
+
+    def test_mixed_targets_with_one_real_identifier_are_kept(self):
+        entry = self.engine.auto_learn_from_correction("don't edit `26Y8MDGO` or legacy_auth.py by hand")
+        self.assertIsNotNone(entry)
+        self.assertIn("legacy_auth", entry["pattern"])
+
+    def test_regex_special_chars_in_targets_are_escaped(self):
+        entry = self.engine.auto_learn_from_correction("never edit `db.migrate_v2.py` by hand, it is generated")
+        self.assertIsNotNone(entry)
+        re.compile(entry["pattern"])
+        self.assertTrue(entry["pattern"].startswith(r"db\.migrate_v2\.py"))
+        self.assertTrue(regex_matches(entry["pattern"], "editing db.migrate_v2.py now"))
+        self.assertIsNone(re.search(entry["pattern"].split("|")[0], "editing dbXmigrate_v2Xpy now"))
+
+    def test_bare_negation_fragments_are_not_learned(self):
+        for p in ("không phải, dùng legacy_auth.py", "No, not legacy_auth.py"):
+            self.assertIsNone(self.engine.auto_learn_from_correction(p), p)
+        # A longer prompt with the same opener states a full rule and is still learned.
+        self.assertIsNotNone(self.engine.auto_learn_from_correction(
+            "no, not legacy_auth.py: never edit it directly, always go through jwt_middleware.py"))
 
 
 if __name__ == "__main__":

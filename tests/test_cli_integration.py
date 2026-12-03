@@ -134,6 +134,72 @@ class TestCliIntegration(unittest.TestCase):
         self.assertEqual(res_prune.returncode, 0)
         self.assertIn("No stale or zero-utility facts to prune", res_prune.stdout)
 
+    def _seed_facts(self, *facts):
+        self.facts_path.write_text("".join(json.dumps(f) + "\n" for f in facts), encoding="utf-8")
+
+    def test_facts_prune_previews_by_default_and_deletes_with_yes_after_backup(self):
+        self._seed_facts(
+            {"id": "old", "pattern": "deploy_staging", "fact": "Use make deploy.", "created_at": "2020-01-01T00:00:00Z"},
+            {"id": "new", "pattern": "deploy_prod", "fact": "Use make prod."},
+        )
+        for extra in ([], ["--dry-run"]):
+            res = self._run_te(["facts", "prune"] + extra)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Would prune 1 fact(s)", res.stdout)
+            self.assertIn("[old]", res.stdout)
+            self.assertIn("hits=0", res.stdout)
+            self.assertIn("--yes", res.stdout)
+            self.assertIn('"id": "old"', self.facts_path.read_text(encoding="utf-8"))
+        self.assertEqual(list(self.facts_path.parent.glob("facts.jsonl.bak-*")), [])
+
+        res = self._run_te(["facts", "prune", "--yes"])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Pruned 1 fact(s)", res.stdout)
+        backups = list(self.facts_path.parent.glob("facts.jsonl.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertIn(str(backups[0]), res.stdout)
+        self.assertIn('"id": "old"', backups[0].read_text(encoding="utf-8"))
+        remaining = self.facts_path.read_text(encoding="utf-8")
+        self.assertNotIn('"id": "old"', remaining)
+        self.assertIn('"id": "new"', remaining)
+
+    def test_facts_prune_yes_with_nothing_to_prune_writes_no_backup(self):
+        self._seed_facts({"id": "new", "pattern": "deploy_prod", "fact": "Use make prod."})
+        res = self._run_te(["facts", "prune", "--yes"])
+        self.assertIn("No stale or zero-utility facts to prune", res.stdout)
+        self.assertEqual(list(self.facts_path.parent.glob("facts.jsonl.bak-*")), [])
+
+    def test_unhealthy_patterns_surface_in_list_verify_status_and_events(self):
+        self._seed_facts(
+            {"id": "broken", "pattern": "deploy_(staging", "fact": "Use make deploy."},
+            {"id": "late", "pattern": "((?i)delete_testrun|remove_testrun)", "fact": "Use the API."},
+            {"id": "wide", "pattern": "deploy_prod.{0,4000}failed", "fact": "Use make prod."},
+        )
+        out = self._run_te(["facts", "list"]).stdout
+        self.assertIn("[!] ERROR", out)
+        self.assertIn("[!] WARN late-global-flag", out)
+        self.assertIn("[!] WARN wide-wildcard", out)
+
+        res = self._run_te(["facts", "verify", "--root", self.temp_dir.name])
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("[broken]", res.stdout)
+        self.assertNotIn("[late]", res.stdout)  # warnings are not verify failures
+
+        self.assertIn("3 fact pattern(s) unhealthy", self._run_te(["status"]).stdout)
+        self.assertIn("3 fact pattern(s) unhealthy", self._run_te(["events"]).stdout)
+
+    def test_healthy_patterns_print_no_pattern_line(self):
+        self._seed_facts({"id": "ok", "pattern": "deploy_prod", "fact": "Use make prod."})
+        self.assertNotIn("[!]", self._run_te(["facts", "list"]).stdout)
+        self.assertNotIn("unhealthy", self._run_te(["status"]).stdout)
+        self.assertNotIn("unhealthy", self._run_te(["events"]).stdout)
+        self.assertEqual(self._run_te(["facts", "verify", "--root", self.temp_dir.name]).returncode, 0)
+
+    def test_facts_add_cli_warns_on_late_global_flag(self):
+        res = self._run_te(["facts", "add", "--pattern", "((?i)delete_testrun|remove_testrun)", "--fact", "Use the API.", "--id", "late"])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("[!] WARN late-global-flag", res.stdout)
+
     def test_pre_invocation_hook_contract(self):
         # Seed a fact
         self._run_te([

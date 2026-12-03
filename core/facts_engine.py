@@ -43,23 +43,43 @@ from core.fact_helpers import (  # noqa: F401  re-exported: other modules and te
     detect_user_correction,
     estimate_tokens,
     extract_fact_prescriptions,
+    fact_pattern_issues,
     file_lock,
     find_common_bin,
     fold_vietnamese,
     get_default_facts_path,
     get_global_facts_path,
     is_dead_fact,
+    is_ephemeral_id,
     is_fact_missing_in_command,
     is_noisy_recovery_command,
     is_prescribed_command_present,
     lint_fact_content,
     lint_pattern,
     min_rule_chars,
+    normalize_pattern,
     normalize_text,
+    pattern_health,
     redact_secrets,
     regex_matches,
     tool_call_signature,
 )
+
+
+_NEGATION_FRAGMENT_RE = re.compile(r"\s*(?:không phải\s*,|no\s*,\s*not\b)", re.IGNORECASE)
+
+_REPORTED_BAD_PATTERNS: Set[Tuple[str, str]] = set()
+
+
+def _report_bad_pattern(fact: Dict, exc: re.error) -> None:
+    """A stored fact whose pattern cannot compile never fires; log one `pattern_error` event per fact id per
+    process (per event log) instead of failing silently on every prompt."""
+    from core.event_log import get_event_log_path, log_event  # lazy: event_log imports this module
+    key = (str(get_event_log_path()), str(fact.get("id")))
+    if key in _REPORTED_BAD_PATTERNS:
+        return
+    _REPORTED_BAD_PATTERNS.add(key)
+    log_event("pattern_error", fact_id=fact.get("id"), pattern=fact.get("pattern"), error=str(exc))
 
 
 # Per-fact counters live in a local sidecar (`facts.stats.json`), not in the committed facts file,
@@ -285,6 +305,9 @@ class FactsEngine:
             raise ValueError("A fact needs a pattern or a tool regex.")
         if len(pattern) > 500 or len(tool or "") > 500:
             raise ValueError("Regex pattern is too long (maximum 500 characters).")
+        # Bare global flags in the middle (`((?i)a|b)`) work on Python < 3.11 only; store them hoisted, warn the caller.
+        warnings = [m for level, _, m in pattern_health(pattern) if level == "WARN"]
+        pattern = normalize_pattern(pattern)
         if tool:
             try:
                 re.compile(tool, re.IGNORECASE)
@@ -368,7 +391,7 @@ class FactsEngine:
             facts.append(new_entry)
 
         self._write(path, facts)
-        return new_entry
+        return dict(new_entry, warnings=warnings) if warnings else new_entry
 
     @_facts_locked
     def remove_fact(self, fact_id_or_pattern: str, scope: str = "project") -> bool:
@@ -468,7 +491,8 @@ class FactsEngine:
             try:
                 if is_always or regex_matches(pattern, text):
                     candidates.append(f)
-            except re.error:
+            except re.error as e:
+                _report_bad_pattern(f, e)
                 continue
 
         # Prioritize: 'always' facts first, then Bayesian utility score + pattern specificity
@@ -593,7 +617,8 @@ class FactsEngine:
                     injected_delta += tok_cost
                     saved_delta += tok_saved
                     needs_save = True
-            except re.error:
+            except re.error as e:
+                _report_bad_pattern(f, e)
                 continue
 
         if needs_save and record_hits:
@@ -729,11 +754,18 @@ class FactsEngine:
         if not _CORRECTION_TRIGGER_RE.search(norm):
             return None
 
+        # A bare negation fragment ("không phải, dùng foo.py", "no, not bar.py") continues an earlier turn and
+        # states no rule of its own. Deliberately narrow: only these two literal openers, and only when short.
+        if _NEGATION_FRAGMENT_RE.match(norm) and len(norm.split()) < 5:
+            return None
+
         targets = _extract_correction_targets(norm)
         if not targets:
             return None
+        if all(is_ephemeral_id(t) for t in targets):  # `26Y8MDGO`, a UUID, a phone: one record, never a recurring rule
+            return None
 
-        pattern = "|".join(targets[:2])
+        pattern = "|".join(re.escape(t) for t in targets[:2])
         if lint_pattern(pattern):  # bare tool names (pip, pytest) fire on every mention: anchor them in the correction's own words
             pattern = contextualize_pattern(targets[:2], norm)
             if not pattern:

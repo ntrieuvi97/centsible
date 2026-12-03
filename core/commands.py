@@ -2,9 +2,10 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict
 
@@ -17,6 +18,7 @@ from core.transcript import _parse_ts, analyze_transcript, claude_project_dir, c
 from core.fact_audit import replay_facts, verify_facts
 from core.fact_tune import apply_suggestions, tune_facts
 from core.event_log import read_events, summarize_events
+from core.fact_helpers import fact_pattern_issues
 from core.facts_engine import FactsEngine, derive_summary, get_global_facts_path, register_storage, registered_storage_dirs
 from core.loop_guard import (AUTO_LEARN_ENV, CONFIG_KEYS, INJECT_CHOICES, INJECT_ENV, MODE_ENV, MODES, REFLECT_ENV, get_config_path, load_config, normalize_reflect_mode, resolve_inject_mode, resolve_mode, resolve_reflect, resolve_threshold, save_config)
 
@@ -126,6 +128,8 @@ def cmd_facts(args, engine, facts_parser) -> int:
                 print(f"  Pattern: {f.get('pattern')}")
             if f.get("tool"):
                 print(f"  Tool:    {f['tool']}" + (f" (args: {', '.join(f['arg_keys'])})" if f.get("arg_keys") else ""))
+            for level, _code, message in fact_pattern_issues(f):
+                print(f"  [!] {level} {message}")
             print(f"  Fact:    {f.get('fact')}\n")
         return 0
 
@@ -144,6 +148,8 @@ def cmd_facts(args, engine, facts_parser) -> int:
             print(f"✗ Not saved: {e}", file=sys.stderr)
             return 2
         print(f"✓ Added micro-fact [{entry['id']}]: '{entry['fact']}' (Trigger: {entry['pattern'] or 'tool ' + entry['tool']})")
+        for message in entry.get("warnings", []):
+            print(f"  [!] WARN {message}")
         return 0
 
     elif args.facts_action == "remove":
@@ -164,22 +170,26 @@ def cmd_facts(args, engine, facts_parser) -> int:
 
     elif args.facts_action == "prune":
         scope = "global" if getattr(args, "is_global", False) else "project"
-        pruned, kept = engine.prune_facts(
-            min_hits=args.min_hits,
-            max_age_days=args.days,
-            dry_run=args.dry_run,
-            scope=scope,
-        )
+        delete = args.yes and not args.dry_run  # deletion is opt-in; --dry-run is kept as a no-op for old scripts
+        prune_args = dict(min_hits=args.min_hits, max_age_days=args.days, scope=scope)
+        pruned, kept = engine.prune_facts(dry_run=True, **prune_args)
         if not pruned:
             print(f"✓ No stale or zero-utility facts to prune (checked {len(kept)} active facts).")
             return 0
-        action_word = "Would prune" if args.dry_run else "Pruned"
-        print(f"=== Centsible Facts Pruning 🪙 ===")
-        print(f"• {action_word} {len(pruned)} fact(s) ({len(kept)} remaining):")
+        backup = None
+        if delete:
+            src = engine._scope_path(scope)
+            backup = src.with_name(f"{src.name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+            shutil.copy2(src, backup)
+            pruned, kept = engine.prune_facts(dry_run=False, **prune_args)
+        print("=== Centsible Facts Pruning 🪙 ===")
+        print(f"• {'Pruned' if delete else 'Would prune'} {len(pruned)} fact(s) ({len(kept)} remaining):")
         for f in pruned:
-            print(f"  - [{f.get('id')}] ({f.get('pattern')}) -> {f.get('fact')} [Reason: {f.get('prune_reason')}]")
-        if args.dry_run:
-            print("\nRun without --dry-run to commit deletion.")
+            print(f"  - [{f.get('id')}] ({f.get('pattern')}) -> {f.get('fact')} [Reason: {f.get('prune_reason')}; {_prune_evidence(f)}]")
+        if delete:
+            print(f"\nBackup of the facts file before deletion: {backup}")
+        else:
+            print(f"\nDry run: nothing deleted. Re-run with --yes to delete these {len(pruned)} fact(s) (a backup is written first).")
         return 0
 
     elif args.facts_action == "verify":
@@ -194,6 +204,18 @@ def cmd_facts(args, engine, facts_parser) -> int:
     else:
         facts_parser.print_help()
         return 1
+
+
+def _prune_evidence(f) -> str:
+    """hits / attribution / age of a fact, so a prune preview shows why each one qualifies."""
+    hits, applied = f.get("hits", 0), f.get("attributed_hits", 0)
+    text = f"hits={hits}, applied={applied}"
+    try:
+        created = datetime.fromisoformat(str(f.get("created_at", "")).replace("Z", "+00:00"))
+        text += f", age={(datetime.now(timezone.utc) - created).days}d"
+    except ValueError:
+        pass
+    return text
 
 
 def _repo_root(explicit: str = "") -> Path:
@@ -217,9 +239,9 @@ def _facts_verify(args, engine) -> int:
         print(f"✓ {len(facts)} fact(s) checked, every named file and command was found.")
     else:
         for i in issues:
-            print(f"{'✗' if i['level'] == 'stale' else '!'} [{i['id']}] {i['message']}")
-        print(f"\n{len(facts)} fact(s) checked. '✗' = stale (fix or `centsible facts remove <id>`), '!' = tool missing on this machine only.")
-    return 1 if any(i["level"] == "stale" for i in issues) else 0
+            print(f"{'✗' if i['level'] in ('stale', 'error') else '!'} [{i['id']}] {i['message']}")
+        print(f"\n{len(facts)} fact(s) checked. '✗' = stale path or invalid pattern (fix or `centsible facts remove <id>`), '!' = tool missing on this machine only.")
+    return 1 if any(i["level"] in ("stale", "error") for i in issues) else 0
 
 
 def _facts_replay(args, engine) -> int:
@@ -271,6 +293,12 @@ def _facts_tune(args, engine) -> int:
     return 0
 
 
+def _unhealthy_patterns_line(engine) -> str:
+    """One line counting facts whose pattern is invalid or fragile; empty when every pattern is healthy."""
+    bad = sum(1 for f in engine.list_facts() if fact_pattern_issues(f))
+    return f"{bad} fact pattern(s) unhealthy (invalid, fragile or too wide): run `centsible facts list`" if bad else ""
+
+
 def cmd_status(args, engine) -> int:
     summary = engine.get_metrics_summary()
     b_tok, b_calls = resolve_threshold("session_budget_tokens"), resolve_threshold("session_budget_calls")
@@ -313,6 +341,8 @@ def cmd_status(args, engine) -> int:
     else:
         print("• Session Budget: off (centsible config set session_budget_tokens <N>)")
     print("• Status:         Active")
+    if unhealthy := _unhealthy_patterns_line(engine):
+        print(f"• Patterns:       {unhealthy}")
     if summary['total_facts'] == 0:
         print("• Tip:            No facts found. Run '/centsible-harvest' or 'centsible harvest' to discover golden facts.")
     return 0
@@ -367,6 +397,8 @@ def cmd_events(args, engine) -> int:
         print(json.dumps(summ, ensure_ascii=False, indent=2))
         return 0
     print(f"Events in last {args.days}d: {summ['total']}")
+    if unhealthy := _unhealthy_patterns_line(engine):
+        print(f"⚠ {unhealthy}")
     for agent, counts in sorted(summ["agents"].items()):
         print(f"• {agent}: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     dead = [(fid, f) for fid, f in summ["facts"].items() if f["shown"] >= 20 and f["applied"] == 0 and not fid.startswith("builtin_")]  # builtin guards warn, they are never "applied"

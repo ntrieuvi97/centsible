@@ -116,8 +116,8 @@ centsible events [--days 7] [--agent main] [--json]    # hint/block/apply counts
 centsible facts add --pattern "<regex>" --fact "<one line>" [--category gotcha] [--global]
 centsible facts list
 centsible facts test "<prompt>"
-centsible facts prune [--days 30] [--min-hits 20] [--dry-run]   # remove stale or zero-utility facts
-centsible facts verify [--root DIR]                  # files named in facts still exist? exit 1 if a path is stale
+centsible facts prune [--days 30] [--min-hits 20] [--yes]   # preview stale or zero-utility facts; --yes deletes them (after a .bak-<timestamp> backup)
+centsible facts verify [--root DIR]                  # files named in facts still exist, patterns compile? exit 1 if a path is stale or a pattern invalid
 centsible facts replay [--days 30] [--transcripts DIR]   # replay past sessions: which facts never fire, fire too often, or are redundant
 centsible facts tune [--days 30] [--transcripts DIR] [--apply]   # suggest remove / narrow / merge from hits, applies and past sessions
 centsible facts remove <id_or_pattern>
