@@ -157,7 +157,7 @@ class TestCliIntegration(unittest.TestCase):
         self.assertIn("Pruned 1 fact(s)", res.stdout)
         backups = list(self.facts_path.parent.glob("facts.jsonl.bak-*"))
         self.assertEqual(len(backups), 1)
-        self.assertIn(str(backups[0]), res.stdout)
+        self.assertIn(backups[0].name, res.stdout)  # name only: Windows temp dirs have 8.3 short and long forms
         self.assertIn('"id": "old"', backups[0].read_text(encoding="utf-8"))
         remaining = self.facts_path.read_text(encoding="utf-8")
         self.assertNotIn('"id": "old"', remaining)
