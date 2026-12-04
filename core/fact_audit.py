@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from core.fact_helpers import (
     extract_fact_prescriptions,
+    fact_pattern_issues,
     is_fact_missing_in_command,
     regex_matches,
 )
@@ -59,11 +60,15 @@ def _referenced_binaries(text: str) -> List[str]:
 
 def verify_facts(facts: List[Dict[str, Any]], root: Path) -> List[Dict[str, str]]:
     """Issues as {id, level, message}. level 'stale' = a named path is gone (act on it);
+    'error' = the pattern does not compile, so the fact never fires (act on it);
     'warn' = a named binary is not on this machine's PATH (may just be this machine)."""
     issues: List[Dict[str, str]] = []
     names: Optional[Set[str]] = None
     for f in facts:
         fid = str(f.get("id"))
+        for level, _code, message in fact_pattern_issues(f):
+            if level == "ERROR":
+                issues.append({"id": fid, "level": "error", "message": message})
         seen: Set[str] = set()
         for tok in _referenced_paths(f"{f.get('fact', '')} {f.get('pattern', '')}"):
             if tok in seen:

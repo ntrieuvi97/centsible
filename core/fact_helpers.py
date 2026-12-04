@@ -145,6 +145,110 @@ def bound_wildcards(pattern: str, span: int = WILDCARD_SPAN) -> str:
     return "".join(out)
 
 
+def _plain_positions(pattern: str):
+    """Indices of pattern characters that are neither escaped nor inside a [class]."""
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+        elif c == "[":
+            j = i + 1 + (pattern[i + 1:i + 2] == "^")
+            if pattern[j:j + 1] == "]":  # leading ] is a literal member
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 2 if pattern[j] == "\\" else 1
+            i = j + 1
+        else:
+            yield i
+            i += 1
+
+
+_GLOBAL_FLAGS_RE = re.compile(r"\(\?([aiLmsux]+)\)")  # bare `(?i)`; not `(?i:...)`, `(?=`, `(?:`, `(?P<`
+_WILDCARD_COUNT_RE = re.compile(r"\.\{(\d*)(,)?(\d*)\}")
+MAX_SANE_WILDCARD = 500
+
+
+def _global_flag_groups(pattern: str) -> Tuple[List[Tuple[int, int, str]], List[Tuple[int, int, str]]]:
+    """(leading, late) bare global flag groups as (start, end, flags). Leading = a chain starting at index 0,
+    which every Python accepts; late = anywhere else, which Python 3.11+ rejects ("global flags not at the start")."""
+    leading: List[Tuple[int, int, str]] = []
+    pos = 0
+    while True:
+        m = _GLOBAL_FLAGS_RE.match(pattern, pos)
+        if not m:
+            break
+        leading.append((m.start(), m.end(), m.group(1)))
+        pos = m.end()
+    late = []
+    for i in _plain_positions(pattern):
+        if i >= pos and pattern.startswith("(?", i):
+            m = _GLOBAL_FLAGS_RE.match(pattern, i)
+            if m:
+                late.append((m.start(), m.end(), m.group(1)))
+    return leading, late
+
+
+@functools.lru_cache(maxsize=512)
+def normalize_pattern(pattern: str) -> str:
+    """Hoist bare global inline flags that sit after index 0 (`((?i)a|b)`) to the front (`(?i)((a|b))`-equivalent).
+
+    Python < 3.11 only warns about those and applies them to the whole pattern; 3.11+ raises, which silently
+    killed such facts. Every pattern without a late flag group is returned byte-for-byte unchanged.
+    """
+    leading, late = _global_flag_groups(pattern)
+    if not late:
+        return pattern
+    flags = "".join(dict.fromkeys("".join(f for _, _, f in leading + late)))
+    out, last = [], 0
+    for start, end, _ in leading + late:
+        out.append(pattern[last:start])
+        last = end
+    out.append(pattern[last:])
+    return f"(?{flags})" + "".join(out)
+
+
+def pattern_health(pattern: str) -> List[Tuple[str, str, str]]:
+    """Problems with a fact pattern as (level, code, message): ERROR = cannot compile (the fact never fires),
+    WARN = compiles but is fragile or too wide. Late global flags are detected on every Python version."""
+    issues: List[Tuple[str, str, str]] = []
+    if not pattern or pattern == "*":
+        return issues
+    normalized = normalize_pattern(normalize_text(pattern))
+    try:
+        re.compile(normalized, re.IGNORECASE)
+    except re.error as e:
+        issues.append(("ERROR", "invalid-regex", f"invalid-regex: {e}; this fact never fires"))
+    _, late = _global_flag_groups(normalize_text(pattern))
+    if late:
+        shown = ", ".join(sorted({f"(?{f})" for _, _, f in late}))
+        issues.append((
+            "WARN", "late-global-flag",
+            f"late-global-flag: {shown} is not at the start of the pattern; Python 3.11+ rejects that "
+            "(centsible hoists it to the front when matching, but fix the pattern)",
+        ))
+    for i in _plain_positions(pattern):
+        m = _WILDCARD_COUNT_RE.match(pattern, i) if pattern[i] == "." else None
+        if not m:
+            continue
+        bound = m.group(3) if m.group(2) else m.group(1)
+        if bound.isdigit() and int(bound) > MAX_SANE_WILDCARD:
+            issues.append((
+                "WARN", "wide-wildcard",
+                f"wide-wildcard: '{m.group(0)}' spans up to {int(bound)} chars (over {MAX_SANE_WILDCARD}), "
+                "so the fact can fire on unrelated text; narrow it",
+            ))
+            break
+    return issues
+
+
+def fact_pattern_issues(fact: Dict[str, Any]) -> List[Tuple[str, str, str]]:
+    """pattern_health of a stored fact; `always` facts and `*` are never compiled, so they have no issues."""
+    if fact.get("category") == "always":
+        return []
+    return pattern_health(str(fact.get("pattern") or ""))
+
+
 def debug_warn(where: str, exc: BaseException) -> None:
     """Hooks must never break the agent, so failures are swallowed; set CENTSIBLE_DEBUG=1 to see them on stderr."""
     if os.environ.get("CENTSIBLE_DEBUG"):
@@ -236,7 +340,7 @@ def _word_bound(pattern: str) -> str:
 
 def regex_matches(pattern: str, text: str) -> bool:
     """Match regex against text with NFC normalization and Vietnamese accent-insensitive fallback."""
-    norm_pat = _word_bound(bound_wildcards(normalize_text(pattern)))
+    norm_pat = _word_bound(bound_wildcards(normalize_pattern(normalize_text(pattern))))
     norm_txt = normalize_text(text)
     if re.search(norm_pat, norm_txt, re.IGNORECASE):
         return True
@@ -741,6 +845,20 @@ def _extract_correction_targets(prompt: str) -> List[str]:
         _add(m.group(1))
 
     return targets
+
+
+_EPHEMERAL_ID_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",  # UUID
+    r"[0-9a-f]{16,}",                                                    # long hex digest / object id
+    r"84\d{9,10}|0\d{9}",                                                # phone number
+    r"ORD[-_]?\d+",                                                      # ORD-12345 style order number
+))
+_ORDER_ID_RE = re.compile(r"(?=.*\d)[A-Z0-9]{8}")  # case-sensitive: 8 upper-case alphanumerics with a digit (26Y8MDGO)
+
+
+def is_ephemeral_id(token: str) -> bool:
+    """True for one-off ids (order id, UUID, long hex, phone, ORD-123) that name a single record, not a recurring situation."""
+    return bool(_ORDER_ID_RE.fullmatch(token) or any(r.fullmatch(token) for r in _EPHEMERAL_ID_RES))
 
 
 def detect_user_correction(prompt: str) -> Optional[str]:

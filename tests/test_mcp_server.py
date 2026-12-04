@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -29,7 +30,7 @@ class TestMcpServer(unittest.TestCase):
         self.centsible_home.mkdir(parents=True)
         (self.centsible_home / "events.jsonl").write_text(
             json.dumps({
-                "ts": "2026-11-23T01:00:00Z",
+                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "event": "applied",
                 "session": "s1",
                 "agent": "claude",

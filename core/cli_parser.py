@@ -74,7 +74,8 @@ def build_parser():
     facts_prune = facts_sub.add_parser("prune", help="Prune stale or zero-utility micro-facts")
     facts_prune.add_argument("--days", type=int, default=30, help="Prune facts older than N days with 0 hits (default: 30)")
     facts_prune.add_argument("--min-hits", type=int, default=20, help="Prune facts with >= N hits but 0% attribution (default: 20)")
-    facts_prune.add_argument("--dry-run", action="store_true", help="Preview facts to prune without deleting")
+    facts_prune.add_argument("--yes", action="store_true", help="Actually delete (default is a preview); the facts file is backed up to <file>.bak-<timestamp> first")
+    facts_prune.add_argument("--dry-run", action="store_true", help="Preview only (already the default; kept for old scripts)")
     facts_prune.add_argument("--global", dest="is_global", action="store_true", help="Prune global facts file")
 
     # facts verify
